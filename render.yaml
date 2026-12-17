@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: tia-tay-api
+    runtime: node
+    plan: free
+    rootDir: functions
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: GOOGLE_CLOUD_PROJECT
+        value: tia-tay-cumunica
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        value: /etc/secrets/firebase-admin.json
+      - key: TIA_PORTAL_URL
+        value: https://tia-tay-cumunica.web.app
+      - key: TIA_RECHECK_PLAY
+        value: "true"
+      - key: TIA_OWNER_UID
+        sync: false
