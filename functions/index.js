@@ -1,13 +1,18 @@
 'use strict';
 const {randomBytes,createHash}=require('node:crypto');
-const {initializeApp}=require('firebase-admin/app');
+const {initializeApp,cert}=require('firebase-admin/app');
 const {getAuth}=require('firebase-admin/auth');
 const {getFirestore,Timestamp,FieldValue}=require('firebase-admin/firestore');
 const {onCall,HttpsError}=require('firebase-functions/v2/https');
 const {onMessagePublished}=require('firebase-functions/v2/pubsub');
 const {defineString}=require('firebase-functions/params');
 const {GoogleAuth}=require('google-auth-library');
-initializeApp();
+const credentialsPath=process.env.GOOGLE_APPLICATION_CREDENTIALS;
+if (credentialsPath && !process.env.FIREBASE_AUTH_EMULATOR_HOST) {
+  initializeApp({credential:cert(credentialsPath)});
+} else {
+  initializeApp();
+}
 
 const db=getFirestore();
 const ownerUid=defineString('TIA_OWNER_UID',{default:''});
@@ -212,12 +217,18 @@ exports.exchangeDeviceLogin=onCall(settings,async req=>{
   const secret=String(req.data?.secret||'');
   if (!/^[a-f0-9]{64}$/.test(secret)) throw new HttpsError('invalid-argument','Código inválido.');
   const ref=authLinks.doc(sha(secret));
-  const uid=await db.runTransaction(async t=>{
+  const pending=await ref.get();
+  if (!pending.exists || pending.get('used') || pending.get('expiresAt').toMillis()<=Date.now()) {
+    return {token:null};
+  }
+  const uid=pending.get('uid');
+  const token=await getAuth().createCustomToken(uid);
+  const consumed=await db.runTransaction(async t=>{
     const snap=await t.get(ref);
-    if (!snap.exists || snap.get('used') || snap.get('expiresAt').toMillis()<=Date.now()) return null;
+    if (!snap.exists || snap.get('used') || snap.get('uid')!==uid || snap.get('expiresAt').toMillis()<=Date.now()) return false;
     t.update(ref,{used:true});
-    return snap.get('uid');
+    return true;
   });
-  return {token:uid?await getAuth().createCustomToken(uid):null};
+  return {token:consumed?token:null};
 });
 
