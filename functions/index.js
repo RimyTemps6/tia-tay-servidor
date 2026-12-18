@@ -19,7 +19,12 @@ const ownerUid=defineString('TIA_OWNER_UID',{default:''});
 const webOrigin=defineString('TIA_PORTAL_URL',{default:'https://tia-tay-cumunica.web.app'});
 const pkg='app.falaazul';
 const product='tia_tay_mensal';
-const plan='mensal';
+const maxProfiles=10;
+function planProfiles(id) {
+  if (id==='mensal') return 1;
+  const match=/^perfis-([1-9]|10)$/.exec(id||'');
+  return match ? Number(match[1]) : 0;
+}
 const day=86400000;
 const sha=s=>createHash('sha256').update(s).digest('hex');
 const accounts=db.collection('tiaAccounts');
@@ -35,16 +40,31 @@ function uidFor(req) {
   return req.auth.uid;
 }
 function owner(uid) { return !!ownerUid.value() && uid===ownerUid.value(); }
-function expiry(record) {
-  return Math.max(record?.giftUntil?.toMillis()||0,record?.playUntil?.toMillis()||0);
-}
-async function access(uid) {
+async function access(uid, transaction=null) {
+  const get=ref=>transaction ? transaction.get(ref) : ref.get();
+  const now=Date.now();
   const root=owner(uid);
-  const data=(await accounts.doc(uid).get()).data();
-  return {owner:root,active:root||expiry(data)>Date.now(),until:root?null:expiry(data),serverTime:Date.now()};
-}
-async function requireAccess(uid) {
-  if (!(await access(uid)).active) throw new HttpsError('permission-denied','Sua conta precisa de acesso ativo.');
+  if (root) return {owner:true,active:true,until:null,profiles:maxProfiles,playProfiles:0,profilePlans:true,serverTime:now};
+  const [account,gifts]=await Promise.all([get(accounts.doc(uid)),get(grants.where('claimedBy','==',uid))]);
+  const data=account.data();
+  const playUntil=data?.playUntil?.toMillis()||0;
+  const playProfiles=playUntil>now ? data.playProfiles||1 : 0;
+  let giftProfiles=0, giftUntil=0, legacyUntil=0, hasLegacy=false;
+  const ordered=gifts.docs.map(g=>g.data()).sort((a,b)=>(a.claimedAt?.toMillis()||0)-(b.claimedAt?.toMillis()||0));
+  for (const gift of ordered) {
+    if (!gift.accessUntil) {
+      hasLegacy=true;
+      if (!gift.revokedAt) legacyUntil=Math.max(legacyUntil,gift.claimedAt?.toMillis()||0)+gift.days*day;
+      continue;
+    }
+    if (!gift.revokedAt && gift.accessUntil.toMillis()>now) {
+      giftUntil=Math.max(giftUntil,gift.accessUntil.toMillis());
+      giftProfiles=Math.max(giftProfiles,gift.profiles||1);
+    }
+  }
+  if (!hasLegacy) legacyUntil=data?.giftUntil?.toMillis()||0;
+  const profiles=Math.max(playProfiles,giftProfiles,legacyUntil>now?1:0);
+  return {owner:false,active:profiles>0,profiles,playProfiles,profilePlans:true,until:Math.max(playUntil,giftUntil,legacyUntil),serverTime:now};
 }
 exports.account=onCall(settings,async req=>{
   const uid=uidFor(req);
@@ -75,30 +95,57 @@ exports.account=onCall(settings,async req=>{
   return access(uid);
 });
 
-exports.createGift=onCall(settings,async req=>{
+function giftOwner(req) {
   const uid=uidFor(req);
-  if (!owner(uid)) throw new HttpsError('permission-denied','Apenas a proprietária pode gerar presentes.');
-  const days=req.data?.days;
-  if (![30,90,365].includes(days)) throw new HttpsError('invalid-argument','Escolha 30, 90 ou 365 dias.');
-  const token=randomBytes(32).toString('base64url');
-  await grants.doc(sha(token)).create({days,createdBy:uid,expiresAt:Timestamp.fromMillis(Date.now()+30*day)});
-  return {url:new URL('/#presente='+token,(process.env.TIA_PORTAL_URL || webOrigin.value() || "https://tia-tay-cumunica.web.app")).href,validDays:days};
+  if (!owner(uid)) throw new HttpsError('permission-denied','Apenas a proprietária pode gerenciar presentes.');
+  return uid;
+}
+function formatGift(doc) {
+  const gift=doc.data(), now=Date.now();
+  const until=gift.accessUntil?.toMillis() || (gift.claimedAt ? gift.claimedAt.toMillis()+gift.days*day : 0);
+  const deadline=gift.expiresAt.toMillis();
+  return {id:doc.id,days:gift.days,profiles:gift.profiles||1,expiresAt:deadline,accessUntil:until,
+    status:gift.revokedAt?'revogado':gift.claimedBy?(until>now?'resgatado':'expirado'):(deadline>now?'ativo':'expirado')};
+}
+exports.createGift=onCall(settings,async req=>{
+  const uid=giftOwner(req);
+  const {days,profiles=1,redeemDays=30}=req.data||{};
+  if (![7,30,90,180,365].includes(days) || !Number.isInteger(profiles) || profiles<1 || profiles>maxProfiles ||
+      ![1,7,30,90].includes(redeemDays)) throw new HttpsError('invalid-argument','Confira a quantidade e os prazos do presente.');
+  const token=randomBytes(32).toString('base64url'), ref=grants.doc(sha(token));
+  const url=new URL('/#presente='+token,process.env.TIA_PORTAL_URL || webOrigin.value() || 'https://tia-tay-cumunica.web.app').href;
+  await ref.create({days,profiles,createdBy:uid,createdAt:FieldValue.serverTimestamp(),expiresAt:Timestamp.fromMillis(Date.now()+redeemDays*day)});
+  return {...formatGift(await ref.get()),url,validDays:days};
+});
+exports.listGifts=onCall(settings,async req=>{
+  const uid=giftOwner(req);
+  const gifts=await grants.where('createdBy','==',uid).get();
+  return {items:gifts.docs.map(formatGift).sort((a,b)=>b.expiresAt-a.expiresAt).slice(0,100)};
+});
+exports.revokeGift=onCall(settings,async req=>{
+  const uid=giftOwner(req), id=req.data?.id;
+  if (!/^[a-f0-9]{64}$/.test(id||'')) throw new HttpsError('invalid-argument','Presente inválido.');
+  const ref=grants.doc(id);
+  await db.runTransaction(async t=>{
+    const snapshot=await t.get(ref);
+    if (snapshot.get('createdBy')!==uid) throw new HttpsError('not-found','Presente não encontrado.');
+    if (!snapshot.get('revokedAt')) t.update(ref,{revokedAt:FieldValue.serverTimestamp()});
+  });
+  return formatGift(await ref.get());
 });
 exports.redeemGift=onCall(settings,async req=>{
   const uid=uidFor(req);
   const token=String(req.data?.token||'');
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new HttpsError('invalid-argument','Link de presente inválido.');
-  const grant=grants.doc(sha(token)), acct=accounts.doc(uid);
+  const grant=grants.doc(sha(token));
   await db.runTransaction(async t=>{
-    const [g,a]=await t.getAll(grant,acct);
-    const value=g.data();
-    if (value?.claimedBy===uid) return;
-    if (!value || value.claimedBy || value.expiresAt.toMillis()<=Date.now()) {
+    const value=(await t.get(grant)).data();
+    if (!value || value.revokedAt) throw new HttpsError('failed-precondition','Presente indisponível ou revogado.');
+    if (value.claimedBy===uid) return;
+    if (value.claimedBy || value.expiresAt.toMillis()<=Date.now()) {
       throw new HttpsError('failed-precondition','Presente indisponível ou vencido.');
     }
-    const from=Math.max(Date.now(),a.data()?.giftUntil?.toMillis()||0);
-    t.update(grant,{claimedBy:uid,claimedAt:FieldValue.serverTimestamp()});
-    t.set(acct,{giftUntil:Timestamp.fromMillis(from+value.days*day)},{merge:true});
+    t.update(grant,{claimedBy:uid,claimedAt:FieldValue.serverTimestamp(),accessUntil:Timestamp.fromMillis(Date.now()+value.days*day)});
   });
   return access(uid);
 });
@@ -112,7 +159,7 @@ async function play(token, acknowledge=false) {
 async function applyPurchase(token, uid, claim=false) {
   const ref=orders.doc(sha(token));
   const purchase=await play(token);
-  const item=purchase.lineItems?.find(it=>it.productId===product&&it.offerDetails?.basePlanId===plan);
+  const item=purchase.lineItems?.find(it=>it.productId===product&&planProfiles(it.offerDetails?.basePlanId));
   if (!item || purchase.externalAccountIdentifiers?.obfuscatedExternalAccountId!==sha(uid)) {
     throw new HttpsError('permission-denied','Esta compra não corresponde a esta conta.');
   }
@@ -126,11 +173,17 @@ async function applyPurchase(token, uid, claim=false) {
     if (order.exists && order.get('uid')!==uid) throw new HttpsError('permission-denied','Compra já vinculada.');
     const current=account.get('playOrder');
     if (!claim && current!==ref.id) return;
-    const prior=account.get('playUntil')?.toMillis()||0;
-    if (claim && current && current!==ref.id && prior>expiration) return;
+    if (claim && current && current!==ref.id) {
+      const prior=account.get('playUntil')?.toMillis()||0;
+      const replacesCurrent=purchase.linkedPurchaseToken && sha(purchase.linkedPurchaseToken)===current;
+      if (!replacesCurrent && (prior>Date.now() || order.exists)) {
+        throw new HttpsError('failed-precondition','Esta compra já foi substituída ou existe outra assinatura ativa.');
+      }
+      if (replacesCurrent) t.set(orders.doc(current),{token:FieldValue.delete(),superseded:true},{merge:true});
+    }
     t.set(ref,{uid,checkedAt:FieldValue.serverTimestamp(),
       ...(process.env.TIA_RECHECK_PLAY==='true'?{token}:{})},{merge:true});
-    t.set(acct,{playOrder:ref.id,playUntil:Timestamp.fromMillis(entitled?expiration:0)},{merge:true});
+    t.set(acct,{playOrder:ref.id,playProfiles:entitled?planProfiles(item.offerDetails.basePlanId):0,playUntil:Timestamp.fromMillis(entitled?expiration:0)},{merge:true});
   });
   if (entitled && purchase.acknowledgementState==='ACKNOWLEDGEMENT_STATE_PENDING') {
     try { await play(token,true); }
@@ -156,30 +209,46 @@ exports.playUpdates=onMessagePublished({...settings,topic:'tia-tay-play',retry:t
 });
 
 exports.cloudBoard=onCall(settings,async req=>{
-  const uid=uidFor(req);
-  await requireAccess(uid);
-  const ref=db.collection('tiaBoards').doc(uid);
-  const body=req.data||{};
-  if (!Object.hasOwn(body,'board')) {
-    const snap=await ref.get();
-    return snap.exists?snap.data():{rev:null};
+  const uid=uidFor(req), body=req.data||{};
+  const root=db.collection('tiaBoards').doc(uid), boards=root.collection('profiles');
+  const profileId=body.profileId;
+  if (profileId!==undefined && !/^[A-Za-z0-9_-]{22}$/.test(profileId)) throw new HttpsError('invalid-argument','Perfil inválido.');
+  const write=Object.hasOwn(body,'board');
+  if (write) {
+    if (typeof body.board!=='string'||Buffer.byteLength(body.board,'utf8')>850000) throw new HttpsError('invalid-argument','Prancha muito grande para sincronizar.');
+    let decoded;
+    try { decoded=JSON.parse(body.board); } catch { throw new HttpsError('invalid-argument','Prancha inválida.'); }
+    if (!Array.isArray(decoded?.pastas)||!decoded.pastas.length) throw new HttpsError('invalid-argument','Prancha inválida.');
   }
-  const board=body.board;
-  if (typeof board!=='string'||Buffer.byteLength(board,'utf8')>850000) {
-    throw new HttpsError('invalid-argument','Prancha muito grande para sincronizar. Reduza as fotos.');
-  }
-  let decoded;
-  try { decoded=JSON.parse(board); } catch { throw new HttpsError('invalid-argument','Prancha inválida.'); }
-  if (!Array.isArray(decoded?.pastas)||!decoded.pastas.length) throw new HttpsError('invalid-argument','Prancha inválida.');
-  const rev=randomBytes(16).toString('base64url');
-  await db.runTransaction(async t=>{
-    const saved=await t.get(ref);
-    if ((saved.get('rev')||null)!==(body.rev||null)) {
-      throw new HttpsError('aborted','A cópia online mudou. Abra a cópia atual antes de publicar outra.');
+  return db.runTransaction(async t=>{
+    const entitlement=await access(uid,t);
+    if (!entitlement.active) throw new HttpsError('permission-denied','Sua conta precisa de acesso ativo.');
+    const rootSnap=await t.get(root);
+    const slots=rootSnap.get('profileSlots')||[];
+    if (body.list===true) {
+      const labels=rootSnap.get('profileNames')||{};
+      return {profiles:slots.slice(0,entitlement.profiles).map(id=>({id,name:labels[id]||'Prancha'}))};
     }
-    t.set(ref,{board,rev});
+    const index=slots.indexOf(profileId);
+    if (index>=entitlement.profiles) throw new HttpsError('permission-denied','Este perfil está acima do limite do plano atual.');
+    const ref=profileId ? boards.doc(profileId) : root;
+    const saved=profileId ? await t.get(ref) : rootSnap;
+    const legado=Boolean(profileId && !saved.exists && slots.length===0 && rootSnap.get('rev'));
+    const atual=legado?rootSnap:saved;
+    if (!write) return {rev:atual.get('rev')||null,board:atual.get('board')||null,legacy:legado};
+    if (profileId && index<0 && slots.length>=entitlement.profiles) throw new HttpsError('permission-denied','Você atingiu o limite de perfis na nuvem.');
+    if (!profileId && slots.length) throw new HttpsError('failed-precondition','Atualize o Tia Tay para editar este perfil na nuvem.');
+    if ((atual.get('rev')||null)!==(body.rev||null)) throw new HttpsError('aborted','A cópia online mudou. Abra a cópia atual antes de publicar outra.');
+    const rev=randomBytes(16).toString('base64url');
+    t.set(ref,{board:body.board,rev},{merge:true});
+    if (profileId) {
+      const name=typeof body.name==='string' ? body.name.trim().slice(0,48) : '';
+      const names={...rootSnap.get('profileNames'),[profileId]:name||'Prancha'};
+      t.set(root,{profileSlots:index<0?[...slots,profileId]:slots,profileNames:names},{merge:true});
+    }
+    if (legado) t.update(root,{board:FieldValue.delete(),rev:FieldValue.delete()});
+    return {rev};
   });
-  return {rev};
 });
 
 exports.deleteTiaAccount=onCall(settings,async req=>{
@@ -194,7 +263,7 @@ exports.deleteTiaAccount=onCall(settings,async req=>{
   const batch=db.batch();
   if (receipt) batch.set(orders.doc(receipt),{token:FieldValue.delete()},{merge:true});
   batch.delete(account);
-  batch.delete(db.collection('tiaBoards').doc(uid));
+  await db.recursiveDelete(db.collection('tiaBoards').doc(uid));
   await batch.commit();
   await getAuth().deleteUser(uid);
   return {deleted:true};
@@ -231,4 +300,3 @@ exports.exchangeDeviceLogin=onCall(settings,async req=>{
   });
   return {token:consumed?token:null};
 });
-

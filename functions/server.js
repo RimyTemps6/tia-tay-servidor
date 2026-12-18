@@ -5,7 +5,7 @@ const {getAuth} = require('firebase-admin/auth');
 const functions = require('./index');
 const portal = new URL(process.env.TIA_PORTAL_URL || 'https://tia-tay-cumunica.web.app').origin;
 const names = new Set([
-  'account','createGift','redeemGift','verifyPlay','cloudBoard','deleteTiaAccount',
+  'account','createGift','listGifts','revokeGift','redeemGift','verifyPlay','cloudBoard','deleteTiaAccount',
   'completeDeviceLogin','exchangeDeviceLogin',
 ]);
 const statusFor = {
